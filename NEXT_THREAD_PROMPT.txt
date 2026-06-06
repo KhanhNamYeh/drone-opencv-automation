@@ -1,0 +1,88 @@
+Read architecture.md (canonical target architecture) and CODEBASE_SUMMARY_7.txt
+(current code as-built) first. Those are the only two reference docs in this repo.
+
+Continue working on this drone project from the CURRENT code, not from older
+archived notes. Do not change safety-critical flight behavior (arming, takeoff,
+landing, mode switching, MAVLink movement, rangefinder/optical-flow readiness,
+failsafe, emergency stop) without asking first.
+
+Module layout (already follows architecture.md's target folders, but the layers
+still couple through concrete classes rather than the dataclass API gateways):
+- src/mission/  -> runner.py (Mission), detect_mission.py (DetectMissionPlanner),
+                   path_planning.py (CameraTargetPathPlanner streaming centering,
+                   shared helpers).
+- src/drone/    -> controller.py, vehicle.py, custom_vehicle.py, pid.py,
+                   failsafe.py, vehicle_state.py.
+- src/vision/   -> camera.py (CameraManager), detectors/ (circle.py, line.py),
+                   overlays.py.
+- src/infra/    -> logging/ (mission_logger, detect_logger -- no PID logger).
+- src/ui/       -> web_server.py, access_log_filters.py.
+- src/config/   -> constants.py + JSON (centering.json, map_mission.json,
+                   circle_colors.json).
+
+The standalone matrix discovery-scan planner (MatrixScanPathPlanner,
+--auto-mode matrix) and the balanced (1) / one-shot (3) centering strategies
+have been REMOVED. The only auto modes are simple and map; the only centering
+policy is streaming. "map" mode IS the matrix navigation over KNOWN stations.
+
+Current runtime flow to remember:
+- main.py promotes bare shortcuts: "line" -> --use-line, "map" -> --auto-mode
+  map, "video" -> --video, first positional normal|masked -> --stream-mode.
+  Then Mission.start(...).
+- Prompts (skipped under --video, which forces web + manual): preview
+  [local/web/none], control [manual/auto], and if auto, [simple/map].
+- Planner: simple/map -> DetectMissionPlanner (map_mode flips Mission B).
+- The whole flight is one A -> B -> C sequence with a hard rule: NO LANDING
+  DURING MISSIONS. The only landings are the single controller.land() at the end
+  of Mission C, a user command (web UI / Ctrl+C), or a failsafe.
+  - Mission A: white-line follow (use_line_guide) OR threshold-circle wait
+    (default). Failure is non-fatal; continue into B.
+  - Mission B (simple): for each color in centering.json mission_circle
+    (default ["yellow","yellow","blue","red","red","red"]) search forward up to
+    SEARCH_SEGMENT_DISTANCE_M*scale (10 m), brake/settle on detect, center, then
+    drop one servo (run_next_servo) per centered color.
+  - Mission B (map): dead-reckon between known stations in map_mission.json,
+    snap position_now to the station coord after each centering, one drop each.
+  - Mission C: fly backward, find + follow the white line, land at line end
+    (with H-pad centering only in the `line map` flow).
+- Centering uses CameraTargetPathPlanner._centering_step_streaming only:
+  stream a correction every STRATEGY2_TICK_S, land after
+  STRATEGY2_CONSECUTIVE_REQUIRED fresh in-trigger frames, then loosening ticks,
+  then ABORT. Drop trigger is the per-color land_trigger_percent
+  (red 30 / yellow 15 / blue 5) and only FRESH (non-tracked, non-edge)
+  detections may trigger it. Corrections bypass the moving-average history. A
+  pre-detect velocity gate (CENTERING_PREDETECT_SPEED_M_S) blocks reads while
+  the drone is still drifting.
+- Key constants (src/config/constants.py): DEFAULT_ALTITUDE 4.2,
+  CENTER_HOLD_MAX_ATTEMPT_S 40, CENTER_HOLD_LOST_RECOVERY_S 4,
+  POST_CENTERING_HOLD_S 5, SEARCH_FORWARD_SPEED_M_S 0.2,
+  SEARCH_SEGMENT_DISTANCE_M 10, ALPHA_ROTATE_DEG 27,
+  STRATEGY2_MAX_TICKS_PER_OUTER 50, CENTERING_STOP_FALLBACK_SETTLE_S 1.5.
+- Camera detection_mode in {circle, line, threshold}; web stream mode
+  normal/masked; recording_only bypass for --video (writes camera.h264).
+- custom_vehicle listeners: EKF_STATUS_REPORT, DISTANCE_SENSOR,
+  LOCAL_POSITION_NED, OPTICAL_FLOW, OPTICAL_FLOW_RAD. position_now is integrated
+  from Pixhawk velocity (MeasuredMotionTracker), gated by the horizontal-movement
+  readiness check and the no-measured-movement watchdog.
+
+Verification commands (simulation-safe):
+- python -m unittest src.test.test_camera_target_path_planner
+- python -m unittest src.test.test_mission_startup_mode
+- python -m unittest src.test.test_circle_detector
+- python -m unittest src.test.test_mission_logger
+- python -m unittest src.test.test_altitude_failsafe
+- python -m unittest src.test.test_web_server_routes   (skips if Flask absent)
+- python -m compileall main.py src
+  (test_camera_stream_generators inits the camera stack -- run it on the Pi.)
+
+Likely next safe work:
+- Bench-test Mission A/B/C transitions (line vanish handoff, threshold-circle
+  wait, map hop MISS skip, Mission C line return + H-pad) before flight.
+- Bench-test streaming centering with real tracked/fresh detector alternation
+  and verify the per-color land_trigger windows behave per circle size.
+- Progress the architecture.md refactor: introduce the TargetReport /
+  HighLevelCommand / Telemetry gateways so the layers stop calling concrete
+  classes across boundaries.
+- Keep architecture.md, CODEBASE_SUMMARY_7.txt, and this file in sync whenever
+  mission_circle, the A/B/C boundaries, the streaming centering policy, or
+  planner tunables change.

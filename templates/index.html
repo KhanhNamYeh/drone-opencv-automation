@@ -1,0 +1,234 @@
+<!DOCTYPE html>
+<html>
+
+<head>
+    <title>Drone Circle Detection</title>
+    <style>
+        body {
+            font-family: 'Segoe UI', Arial, sans-serif;
+            margin: 20px;
+            text-align: center;
+            background-color: #f0f0f0;
+        }
+
+        h1 {
+            color: #333;
+            margin-bottom: 30px;
+        }
+
+        /* Centered button container */
+        .controls-container {
+            display: flex;
+            justify-content: center;
+            gap: 15px;
+            margin-bottom: 30px;
+        }
+
+        /* Shared button styles */
+        .controls-container button {
+            padding: 12px 25px;
+            cursor: pointer;
+            border-radius: 8px;
+            border: none;
+            font-weight: bold;
+            color: white;
+            text-shadow: 1px 1px 2px rgba(0, 0, 0, 0.2);
+            box-shadow: 0 4px 6px rgba(0, 0, 0, 0.1);
+            transition: all 0.3s ease;
+            text-transform: uppercase;
+        }
+
+        .status-panel {
+            display: inline-flex;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 10px;
+            margin: 0 auto 20px;
+            padding: 10px 14px;
+            background-color: #fff;
+            border: 1px solid #ddd;
+            border-radius: 8px;
+            box-shadow: 0 3px 8px rgba(0, 0, 0, 0.08);
+            color: #333;
+        }
+
+        .status-label {
+            font-weight: 700;
+        }
+
+        .status-value {
+            min-width: 112px;
+            padding: 4px 8px;
+            border-radius: 6px;
+            font-size: 0.88rem;
+            font-weight: 700;
+            line-height: 1.2;
+        }
+
+        .status-details {
+            font-size: 0.9rem;
+            color: #555;
+        }
+
+        .status-centered {
+            background-color: #d1f2df;
+            color: #166534;
+        }
+
+        .status-not-centered {
+            background-color: #fff3cd;
+            color: #7a4f01;
+        }
+
+        .status-no-target {
+            background-color: #f8d7da;
+            color: #842029;
+        }
+
+        /* Per-button colors */
+        .btn-yellow {
+            background-color: #f1c40f;
+            color: #2c3e50 !important;
+            /* Dark text keeps the yellow button readable */
+        }
+
+        .btn-yellow:hover {
+            background-color: #d4ac0d;
+            transform: translateY(-2px);
+        }
+
+        .btn-red {
+            background-color: #e74c3c;
+        }
+
+        .btn-red:hover {
+            background-color: #c0392b;
+            transform: translateY(-2px);
+        }
+
+        .btn-blue {
+            background-color: #3498db;
+        }
+
+        .btn-blue:hover {
+            background-color: #2980b9;
+            transform: translateY(-2px);
+        }
+
+        /* Container video */
+        .container {
+            display: flex;
+            justify-content: center;
+            flex-wrap: wrap;
+            gap: 20px;
+        }
+
+        .video-container {
+            background-color: #fff;
+            border-radius: 12px;
+            padding: 15px;
+            box-shadow: 0 8px 15px rgba(0, 0, 0, 0.1);
+            border: 1px solid #ddd;
+        }
+
+        img {
+            max-width: 640px;
+            width: 100%;
+            height: auto;
+            border-radius: 6px;
+            background-color: #000;
+        }
+
+        h2 {
+            margin-top: 0;
+            margin-bottom: 15px;
+            color: #444;
+            font-size: 1.2rem;
+        }
+    </style>
+</head>
+
+<body>
+    <h1>Drone Circle Detection Stream</h1>
+
+    <div class="controls-container">
+        <button class="btn-yellow" onclick="changeColor('yellow')">Track Yellow</button>
+        <button class="btn-red" onclick="changeColor('red')">Track Red</button>
+        <button class="btn-blue" onclick="changeColor('blue')">Track Blue</button>
+    </div>
+
+    <div class="status-panel" aria-live="polite">
+        <span class="status-label">Centering</span>
+        <span id="centering-state" class="status-value status-no-target">NO TARGET</span>
+        <span id="centering-details" class="status-details">dx: -- | dy: -- | color: -- | stable: 0/2 | threshold: --%</span>
+    </div>
+
+    <div class="container">
+        <div class="video-container">
+            <h2>Detected Circle</h2>
+            <img src="{{ url_for('video_feed') }}" alt="Video Stream">
+        </div>
+    </div>
+
+    <script>
+        function changeColor(color) {
+            fetch('/change_target/' + color)
+                .then(response => response.json())
+                .then(data => {
+                    console.log('Switched to color:', data.new_color);
+                    // Replace this alert with a quieter notification if needed
+                    alert('Target changed to: ' + data.new_color);
+                });
+        }
+
+        function formatOffset(value) {
+            if (value === null || value === undefined || Number.isNaN(Number(value))) {
+                return '--';
+            }
+            return Number(value).toFixed(1);
+        }
+
+        function updateCenteringStatus() {
+            fetch('/centering_status', { cache: 'no-store' })
+                .then(response => response.json())
+                .then(data => {
+                    const state = document.getElementById('centering-state');
+                    const details = document.getElementById('centering-details');
+                    const status = data.status || 'no_target';
+                    const labels = {
+                        centered: 'SUCCESS',
+                        not_centered: 'NOT CENTERED',
+                        no_target: 'NO TARGET'
+                    };
+                    const classes = {
+                        centered: 'status-centered',
+                        not_centered: 'status-not-centered',
+                        no_target: 'status-no-target'
+                    };
+
+                    state.textContent = labels[status] || 'NO TARGET';
+                    state.className = 'status-value ' + (classes[status] || classes.no_target);
+
+                    const dx = formatOffset(data.dx);
+                    const dy = formatOffset(data.dy);
+                    const color = data.color || '--';
+                    const centeredCount = data.centered_frame_count || 0;
+                    const requiredCount = data.stable_frames_required || 2;
+                    const threshold = formatOffset(data.threshold_percent);
+                    details.textContent = `dx: ${dx} | dy: ${dy} | color: ${color} | stable: ${centeredCount}/${requiredCount} | threshold: ${threshold}%`;
+                })
+                .catch(() => {
+                    const state = document.getElementById('centering-state');
+                    const details = document.getElementById('centering-details');
+                    state.textContent = 'NO TARGET';
+                    state.className = 'status-value status-no-target';
+                    details.textContent = 'dx: -- | dy: -- | color: -- | stable: 0/2 | threshold: --%';
+                });
+        }
+
+        updateCenteringStatus();
+        setInterval(updateCenteringStatus, 300);
+    </script>
+</body>
+
+</html>

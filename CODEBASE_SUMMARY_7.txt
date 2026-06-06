@@ -1,0 +1,508 @@
+Drone Project Codebase Summary
+==============================
+
+Purpose
+-------
+This repository is a Python drone-control project for a Raspberry Pi 5 driving a
+Pixhawk/ArduPilot autopilot for autonomous flight in GPS-denied / no-GPS indoor
+environments. The project uses:
+
+- Pixhawk/ArduPilot communication through DroneKit and MAVLink.
+- Optical flow as the main horizontal-position readiness source.
+- A rangefinder (DISTANCE_SENSOR) as the main altitude source.
+- A bottom-facing camera for ground-target detection (color circles, white
+  line, and an H-marked landing pad).
+- A default local OpenCV preview for the processed camera frame.
+- Flask and Socket.IO for an optional browser web UI.
+- GPIO servos for per-target ball-drop actions.
+
+The active mission is the camera mission ("cam"). The whole run is one
+end-to-end A -> B -> C flight (see "Mission A / B / C" below); the planner
+mode only changes how the middle stage (Mission B) is flown.
+
+NOTE on the 3-layer refactor:
+    architecture.md is the canonical TARGET architecture (Vision / Mission /
+    Drone Control with strict API gateways). The folder layout already follows
+    that target (src/vision, src/mission, src/drone, src/infra, src/ui), but the
+    layers still call each other through concrete classes
+    (controller._control_drone_locked, camera_manager.target_dx, ...) rather
+    than the TargetReport / HighLevelCommand / Telemetry dataclasses described
+    in architecture.md. This summary documents the code AS IT IS today; treat
+    architecture.md as where it is headed.
+
+
+Command Line
+------------
+Entry point is main.py. Examples:
+
+    python main.py                      # cam mission, simple auto-mode, strategy 2
+    python main.py map                  # auto-mode map (matrix navigation)
+    python main.py line                 # Mission A follows the white line
+    python main.py line map             # line guide + map navigation + H-pad land
+    python main.py masked 2             # masked web stream, centering strategy 2
+    python main.py video                # record-only session (no image processing)
+
+Bare positional shortcuts are promoted to flags by parse_arguments():
+    line        -> --use-line
+    map         -> --auto-mode map
+    video       -> --video
+    normal|masked (first positional) -> --stream-mode
+
+Important flags:
+    --mission cam                  (only "cam" is supported)
+    --auto-mode simple|map         (default simple)
+    --use-line                     (Mission A = white-line follow)
+    --video                        (record-only: forces web preview + manual,
+                                    writes camera.h264, skips ALL processing)
+    --stream-mode normal|masked    (what /video_feed shows)
+    --simulation                   (SITL at 127.0.0.1:5670)
+    --fc / --baud                  (default /dev/ttyAMA0 @ 115200)
+    --altitude                     (default DEFAULT_ALTITUDE = 4.2 m, * scale)
+    --scale                        (scales distances/altitude/speed)
+
+
+Top-Level Runtime Flow
+----------------------
+1. main.py parses the command line and calls Mission.start(...).
+
+2. Mission startup is handled by src/mission/runner.py (class Mission).
+   It creates or receives:
+   - CameraManager        (src/vision/camera.py)
+   - DroneController       (src/drone/controller.py)
+   - WebServer             (src/ui/web_server.py, only when web preview is used)
+   - MissionLogger + DetectLogger (src/infra/logging/)
+   When Mission builds the default DroneController it loads the circle-centering
+   threshold from src/config/centering.json and passes it as centroid_dis.
+
+3. Takeoff altitude is multiplied by --scale, the web stream mode is applied,
+   the mission log session opens, and a per-frame DetectLogger is attached to
+   the same session directory.
+
+4. The camera stream starts first.
+   CameraManager initializes Picamera2, captures frames, runs the active
+   detector, and stores processed/mask frames for the web UI and planners.
+   - In --video mode the camera loop is set to recording_only=True: it captures
+     and writes camera.h264 but does NO detection / masking / overlay.
+   - Otherwise the initial detect color is armed from the mission color
+     sequence (map mode reads map_mission.json; other modes read centering.json
+     mission_circle[0]).
+
+5. Preview prompt:
+       Select preview mode [local/web/none] (default local):
+   local  = OpenCV window on the Pi (throttled, tiny by default).
+   web    = Flask/Socket.IO server.
+   none   = capture + detection only, no display.
+   (--video skips this prompt and forces web.)
+
+6. Control mode prompt:
+       Select control mode [manual/auto] (default manual):
+   manual = camera + detector + preview only; NO Pixhawk init / arm / takeoff.
+   (--video skips this prompt and forces manual.)
+
+7. If auto, the autonomous planner prompt:
+       Select autonomous mode [simple/matrix/map] (default <cli>):
+   Empty input uses the CLI --auto-mode value.
+
+8. For auto: DroneController.initialize_vehicle(...), arm_and_takeoff(altitude),
+   the selected planner is built and installed via set_path_planner(...), and
+   the mission thread starts via start_mission(round, map, heliport, scale).
+
+
+Planner Selection (src/mission/runner.py::_create_path_planner)
+---------------------------------------------------------------
+    auto_mode == "simple" -> DetectMissionPlanner(map_mode=False)
+    auto_mode == "map"    -> DetectMissionPlanner(map_mode=True)
+The same DetectMissionPlanner class drives both simple and map; map_mode and
+use_line_guide flip the variant of Mission A and Mission B. (The standalone
+matrix discovery-scan planner has been removed; "map" mode IS the matrix
+navigation path, flown over KNOWN stations from map_mission.json.)
+
+
+Mission A / B / C (src/mission/detect_mission.py::DetectMissionPlanner)
+----------------------------------------------------------------------
+The whole flight is one A -> B -> C sequence. A hard rule runs through the
+planner: NO LANDING DURING MISSIONS. Stage failures log a warning and skip /
+continue; the only authorized in-flight landings are the single
+controller.land() at the end of Mission C, a user command (web UI / Ctrl+C),
+or a failsafe.
+
+Mission A (fly out / line up the first target):
+- use_line_guide = True:  follow the white line. A LINE_FOLLOW_WARMUP_S (7 s)
+  warm-up flies straight (vel_x = 0) before line dx steers lateral velocity.
+  Exit when the line leaves the upper region of the frame
+  (LINE_UPPER_REGION_RATIO) for LINE_VANISH_CONSECUTIVE_FRAMES frames, or
+  (non-map only) as soon as the first mission color circle is seen by the
+  parallel HSV pass. In map mode the line is followed to its end, then the
+  drone reverses back onto the line endpoint and stabilizes before Mission B.
+- use_line_guide = False (default): camera in grayscale-THRESHOLD mode (no
+  color detect). Fly forward up to SEARCH_SEGMENT_DISTANCE_M * scale until a
+  circular contour appears in the threshold mask, then switch to circle mode +
+  first mission color so Mission B picks up.
+- Mission A failure is non-fatal: log and continue into Mission B.
+
+Mission B, simple mode (sequential multi-color centering):
+- mission_circle comes from src/config/centering.json
+  (default ["yellow","yellow","blue","red","red","red"]).
+- For each color: arm that single detector color, fly forward up to
+  SEARCH_SEGMENT_DISTANCE_M * scale (10 m) searching for the calibrated circle.
+- On detection: stop, brake against the last commanded motion, settle
+  (TARGET_ACQUIRE), then center with the selected strategy.
+- On centering success the centering itself IS the drop trigger:
+  send a centering stop, hover servo_drop_hover_s, then
+  controller.servo.run_next_servo() -- one servo per color. mission_circle
+  length is the source of truth for how many balls are dropped.
+- Any color failure (search exhausted, centering timeout, edge / lost-target
+  recovery exhausted, movement watchdog) skips that color (no land).
+
+Mission B, map mode (matrix navigation between known stations):
+- Config from src/config/map_mission.json: matrix_size, cell_size_m, entry_cell,
+  stations {name: {cell, color}}, and visit_plan_by_mission_circle. The active
+  color sequence (mission_circle) ALSO lives in map_mission.json here.
+- Snap position_now to the entry cell, then for each station in the visit plan:
+  arm ONLY that station's color (never "any"), dead-reckon a hop toward the
+  station's matrix coordinate at SEARCH_FORWARD_SPEED_M_S until either the color
+  is seen (enter centering) or travelled distance exceeds hop * (1 + margin)
+  -> MISS (skip the station). On centering success, SNAP position_now to the
+  station's ideal coord so drift never accumulates, then drop one servo.
+- The line+map flow (`python main.py line map`) inserts a short F1 search
+  segment (MISSION_B_LINE_MAP_FIRST_SEARCH_DISTANCE_M) after the line ends.
+
+Mission C (return on the line, then land -- the ONLY mission landing):
+1. Settle / hover POST_CENTERING_HOLD_S over the last target.
+2. Switch the detector to line mode and fly BACKWARD
+   (MISSION_C_BACKWARD_SPEED_M_S) searching for the white line, up to
+   MISSION_C_SEARCH_DISTANCE_M.
+3. Follow the line backward (vel_x = line BETA * dx) until the line vanishes for
+   MISSION_C_LINE_VANISH_FRAMES frames -> land in place.
+4. H-pad landing (only `line map`): the threshold mask is scanned in parallel
+   for a circular H pad. If the pad is visible when the line ends (or mid-
+   follow), stream-center strategy 2 onto it before the final land; if no pad is
+   visible at line-vanish, land immediately.
+
+
+Centering (streaming) (src/mission/path_planning.py::CameraTargetPathPlanner)
+---------------------------------------------------------------------------
+There is ONE centering policy: streaming (the legacy balanced/one-shot
+strategies have been removed). DetectMissionPlanner reuses
+CameraTargetPathPlanner._centering_step_streaming so tuning there flows
+everywhere. Each tick streams one correction command every STRATEGY2_TICK_S and
+lands after STRATEGY2_CONSECUTIVE_REQUIRED fresh in-trigger frames. After
+STRATEGY2_MAX_TICKS_PER_OUTER ticks it tries STRATEGY2_EXTRA_TICKS "loosening"
+ticks (each widens the trigger by STRATEGY2_EXTRA_TRIGGER_STEP_PERCENT and needs
+only STRATEGY2_EXTRA_CONSECUTIVE_REQUIRED frame) before ABORT. Correction
+commands bypass the moving-average history to avoid stale near-center overshoot.
+
+Landing/drop trigger is the per-color land_trigger_percent window from
+centering.json (red 30 %, yellow 15 %, blue 5 % by default). Only a FRESH
+(non-tracked) detection inside the window may trigger a drop; tracked /
+memory-recalled or frame-edge detections hold position without triggering.
+
+A pre-detect velocity gate (CENTERING_PREDETECT_SPEED_M_S) makes the centering
+loop wait until measured body speed is low before reading a fresh detector frame,
+so the drone cannot trigger a drop while still drifting past a circle.
+
+
+Main Modules
+------------
+main.py
+    CLI entry point. Promotes bare-digit / keyword shortcuts and calls
+    Mission.start(...).
+
+src/mission/runner.py  (class Mission)
+    Top-level startup sequencing: camera stream, preview/control/auto-mode
+    prompts, planner selection, vehicle init + arm + takeoff, planner install,
+    log session lifecycle, video-recording wiring, and final landing in the
+    finally block.
+
+src/mission/detect_mission.py  (class DetectMissionPlanner)
+    The A -> B -> C planner for simple and map modes, including line follow,
+    threshold-circle wait, map matrix navigation, per-color/per-station servo
+    drops, and Mission C line-return + H-pad landing.
+
+src/mission/path_planning.py
+    Canonical centering helpers and the centering planner:
+    - evaluate_centering_status(...): pure centered / not_centered / no_target.
+    - CameraTargetPathPlanner: the streaming centering step reused by
+      DetectMissionPlanner (and a legacy single-color search state machine).
+    - MeasuredMotionTracker: integrates Pixhawk-reported velocity into
+      controller.position_now and runs the no-measured-movement watchdog.
+    - Shared helpers: _control braking, _stop_for_target_acquire,
+      _wait_until_stopped, _predetect_velocity_ready, _command_centering_correction.
+
+src/drone/controller.py  (class DroneController)
+    Coordinates high-level behavior. Initializes the Vehicle wrapper, arms and
+    takes off, captures the starting yaw for yaw lock, exposes hover/control
+    wrappers (_control_drone_locked, _hover_locked), owns the ServoController,
+    holds ROLL/PITCH/YAW moving-average filters, position_now, and starts the
+    installed path planner. Still owns CircleDetector/LineDetector instances for
+    legacy paths.
+
+src/drone/vehicle.py  (class Vehicle)
+    Wraps DroneKit/MAVLink: Pixhawk connection, mode switching, arming, takeoff,
+    landing, body-frame velocity + yaw commands, PID-backed target movement,
+    flight-status printing, and post-flight autopilot reboot.
+
+src/drone/custom_vehicle.py  (class Custom_DroneKit_Vehicle)
+    Extends DroneKit Vehicle with indoor/non-GPS signals. Message listeners:
+    EKF_STATUS_REPORT, DISTANCE_SENSOR (rangefinder, meters), LOCAL_POSITION_NED,
+    OPTICAL_FLOW, OPTICAL_FLOW_RAD. Custom is_armable: not INITIALISING + valid
+    rangefinder + (ALTHOLD/LOITER OR EKF relative horizontal prediction).
+
+src/drone/failsafe.py  (class FailsafeController, a Thread)
+    Monitors flight state, altitude disagreement, unexpected disarm, LAND/RTL
+    transitions, and manual-control takeover.
+
+src/drone/pid.py
+    PIDController (simple_pid) for pitch/roll/yaw plus
+    evaluate_centering_pitch_kp, which flexes the effective pitch Kp by |error|%
+    across three zones (soft near center, full far away).
+
+src/drone/vehicle_state.py
+    VehicleState enum (preFlight, landed, takeoff, auto, manual, landing).
+
+src/vision/camera.py  (class CameraManager)
+    Owns Picamera2 capture + the processing thread. Selects the active detector
+    via detection_mode in {circle, line, threshold}, stores processed/mask/
+    masked frames, exposes target state (target_found, target_dx, target_dy,
+    target_color_detected, target_was_tracked, target_ellipse_fallback),
+    line state (line_dx_percent, line_mid_y_px), and threshold-circle state
+    (threshold_circle_found, threshold_circle). Provides throttled MJPEG
+    generators, the local OpenCV preview, centering-status display, web stream
+    mode (normal/masked), recording_only bypass, and h264 video recording.
+
+src/vision/detectors/
+    Classical OpenCV detectors:
+    - circle.py  (CircleDetector): unified red/yellow/blue circle detector;
+      detect(frame, target_color="any") covers any-color and single-color
+      search, with per-color short-term tracking (~1.2 s) and ellipse fallback
+      for tilted circles. Applies ALPHA_ROTATE_DEG to rotate (dx, dy) from
+      camera frame into drone body frame.
+    - line.py (LineDetector): white-line follow (Mission A line variant,
+      Mission C). The grayscale-threshold H-pad detection lives in camera.py
+      itself, not a separate detector.
+
+src/vision/overlays.py
+    draw_camera_center_marker and related hardware-free overlay helpers.
+
+src/hardware/servo.py  (class ServoController)
+    Drives GPIO servos (50 Hz PWM) and persists state in
+    src/hardware/servo_state.json. run_next_servo() fires the next ball drop.
+
+src/ui/web_server.py  (class WebServer)
+    Flask + Socket.IO. Routes: / , /video_feed , /mask_feed ,
+    /change_target/<color> , /centering_status. Socket.IO events: connect,
+    disconnect, land_drone, return_home.
+
+src/ui/access_log_filters.py
+    Filters werkzeug access logs for /centering_status so browser polling does
+    not spam the terminal.
+
+src/infra/logging/mission_logger.py  (class MissionLogger)
+    Structured best-effort mission log under logs/YYYYMMDD_mission_N_HHMM/.
+    events.jsonl is one JSON object per line (event_id/event_label, ms GMT+7
+    timestamps alongside UTC, numbers rounded to <= 3 decimals) plus a Markdown
+    summary. Logger failures are printed as warnings and never affect flight.
+
+src/infra/logging/detect_logger.py  (class DetectLogger)
+    JSONL (detect.jsonl) for each successful detection and each centering
+    iteration; attaches to the mission session dir or runs standalone.
+    (There is no PID CSV logger in the current tree.)
+    infra/ now holds only the logging package (math_utils.py and
+    path_optimizer.py were deleted as unused).
+
+src/config/
+    Constants and JSON config (see "Configuration" below).
+
+src/test/
+    Simulation-safe unit tests and manual/integration scripts.
+
+
+Camera and Detection Pipeline
+-----------------------------
+CameraManager captures from Picamera2 and dispatches each frame by
+detection_mode:
+- circle:    CircleDetector. target_color in {red,blue,yellow} restricts the
+             scan; {any, any_circle, circle} scans all three and keeps the
+             largest valid circle.
+- line:      LineDetector -> line_dx_percent, line_mid_y_px (white line follow).
+             With line_parallel_color_detect set, a parallel HSV pass also
+             updates the circle target state during line follow.
+- threshold: grayscale binary mask; the first sufficiently large + circular
+             contour sets threshold_circle_found / threshold_circle (used by
+             Mission A default and the Mission C H-pad).
+
+Important camera byte-order note: Picamera2 with format="RGB888" returns numpy
+arrays in BGR order (a known picamera2 quirk). The capture array is fed directly
+to the detector and the JPEG encoder, both of which expect BGR. Do NOT add
+cv2.cvtColor(frame, COLOR_RGB2BGR) at capture time; doing so swaps channels and
+red circles get detected as blue.
+
+CircleDetector returns a processed frame, mask, x/y percentage offsets, circle
+params, and color. Detection metadata (ellipse_fallback, was_tracked) is exposed
+and copied into CameraManager.target_was_tracked / target_ellipse_fallback for
+the planner. ALPHA_ROTATE_DEG (default 27 deg) rotates the (dx, dy) offsets from
+the camera pixel frame into the drone body frame so all downstream PID/centering
+math sees body-frame error.
+
+Centering status is recomputed once per processed frame from detector output
+only; missing targets or invalid offsets report no_target, with display-only
+hysteresis to reduce UI flicker near the threshold.
+
+
+Control Pipeline
+----------------
+Path planners do not send MAVLink directly. They call DroneController methods,
+which call Vehicle methods:
+
+    Path planner
+      -> DroneController._control_drone_locked(...)
+      -> Vehicle.control_drone(...)
+      -> Vehicle.send_nav_velocity(...)
+      -> MAVLink SET_POSITION_TARGET_LOCAL_NED
+
+Yaw lock: after takeoff DroneController captures the starting yaw; autonomous
+body-frame velocity commands encode yaw lock as a zero-yaw-rate hold.
+
+Target centering converts camera dx/dy into clamped, deadbanded PID inputs
+(_scale_centering_axis) passed into Vehicle.control_drone(target=True). Strategy
+1/2 corrections bypass the moving-average history to avoid stale near-center
+overshoot.
+
+Forward / hop / scan movement requires the horizontal-movement readiness gate:
+armed, GUIDED mode, Python failsafe clear, Pixhawk system status OK, valid
+rangefinder altitude, and rangefinder altitude >= TAKEOFF_ALT_SCALER of the
+takeoff target. position_now advances ONLY from Pixhawk-reported velocity
+integrated into planner body-frame right/forward velocity
+(MeasuredMotionTracker); NO_MEASURED_MOVEMENT_TIMEOUT_S of commanded movement
+with no measured motion aborts that leg (F1 in map mode uses a longer
+MISSION_B_F1_NO_MOVEMENT_TIMEOUT_S).
+
+Centering success uses the strict rule:
+    abs(dx) < threshold_percent and abs(dy) < threshold_percent
+The default threshold is 5.0 % (centering.json); the per-color land/drop trigger
+is a separate, looser window (land_trigger_percent).
+
+
+Pixhawk Communication
+---------------------
+Vehicle connects through DroneKit:
+- Real hardware default: /dev/ttyAMA0 at 115200 baud.
+- Simulation uses SITL at 127.0.0.1:5670.
+
+Custom listeners: EKF_STATUS_REPORT (relative horizontal prediction readiness),
+DISTANCE_SENSOR (rangefinder, meters), LOCAL_POSITION_NED (position/velocity),
+OPTICAL_FLOW + OPTICAL_FLOW_RAD (flow quality). Arming readiness is customized
+for indoor/non-GPS use: a valid rangefinder plus ALTHOLD/LOITER mode or EKF
+relative horizontal prediction. After landing + disarm, Vehicle.exit() sends a
+preflight reboot so the next run starts with a clean EKF state.
+
+
+Failsafe Behavior
+-----------------
+FailsafeController runs in a background thread. In active flight states it prints
+flight status periodically, compares rangefinder altitude against other altitude
+estimates, triggers LAND on altitude disagreement, detects unexpected disarm,
+detects Pixhawk LAND/RTL failsafe, and marks manual state if the mode changes
+away from GUIDED/AUTO/LOITER.
+
+Failsafe, arming, takeoff, landing, mode switching, MAVLink movement,
+rangefinder handling, optical-flow readiness, and emergency stop are
+safety-critical. Do not change them without explicit review and bench testing.
+
+
+Configuration Files
+-------------------
+src/config/constants.py
+    PID coefficients + centering pitch-Kp shaping, ALPHA_ROTATE_DEG (27 deg
+    camera-to-body rotation), movement constraints (MAX_SPEED 0.2, MAX_YAW 10),
+    timeouts, camera defaults (640x640; DEFAULT_FPS 50, DETECT_FPS 15,
+    MAIN_STREAM_FPS 5, MASK_STREAM_FPS 2), DEFAULT_ALTITUDE 4.2, web defaults,
+    and ALL auto-mode planner tunables (LAND_TRIGGER_PERCENT,
+    POST_CENTERING_HOLD_S 5, SEARCH_FORWARD_SPEED_M_S 0.2,
+    SEARCH_SEGMENT_DISTANCE_M 10, TARGET_ACQUIRE_*, CENTER_HOLD_MAX_ATTEMPT_S 40,
+    CENTER_HOLD_LOST_RECOVERY_S 4, CENTERING_PREDETECT_*, line-follow params,
+    Mission A/B/C params, H-pad params, STRATEGY2_* streaming-centering params).
+
+src/config/centering.py
+    Loaders/validators for centering.json: threshold_percent (clamped >= 0.5),
+    mission_circle, land_trigger_percent, expected_area_px, servo_drop_hover_s.
+    SUPPORTED_MISSION_COLORS = ("red","yellow","blue"). No silent fallback for
+    mission_circle / land_trigger_percent / expected_area_px -- a bad JSON makes
+    the mission refuse to run.
+
+src/config/centering.json
+    threshold_percent (5.0), mission_circle (default
+    ["yellow","yellow","blue","red","red","red"]), per-color
+    land_trigger_percent {red 30, yellow 15, blue 5}, expected_area_px,
+    servo_drop_hover_s (0.6).
+
+src/config/map_mission.py / map_mission.json
+    Map-mode (Mission B matrix navigation) config: matrix_size (5),
+    cell_size_m (0.75), entry_cell ([0,2]), mission_circle, stations
+    {F1..F6: cell+color}, visit_plan_by_mission_circle, hop_overshoot_margin
+    (0.30). Loader validates structure and color/plan alignment. This is the
+    ONLY matrix config left (matrix_planner.json / position.json were deleted
+    with the discovery-scan planner).
+
+src/config/colors.py / circle_colors.json
+    HSV / RGB color calibration loaders and ranges for circle and line/threshold
+    detection. circle_colors.json is the single source of truth (white_color.json
+    and temp.json were deleted as unused).
+
+
+Tests
+-----
+The simulation-safe tests actually present under src/test/:
+
+    python -m unittest src.test.test_camera_target_path_planner
+    python -m unittest src.test.test_circle_detector
+    python -m unittest src.test.test_mission_startup_mode
+    python -m unittest src.test.test_mission_logger
+    python -m unittest src.test.test_altitude_failsafe
+    python -m unittest src.test.test_camera_stream_generators
+    python -m unittest src.test.test_web_server_routes      # skips if Flask absent
+    python -m compileall main.py src
+
+test_camera_target_path_planner covers the pure centering-status helper, the
+strict threshold rule, streaming centering behavior, tracked/memory in-trigger
+hold, edge budget, and lost-target recovery.
+
+(test_camera_stream_generators initializes the camera stack, so run it on the
+Pi, not on a dev machine without picamera2.)
+
+
+Known Limitations
+-----------------
+- No dependency manifest is checked in.
+- Camera startup requires Picamera2 and a working Pi camera.
+- Local preview requires an OpenCV GUI-capable display (e.g. Pi desktop over
+  RealVNC). Keep preview size/FPS conservative; startup continues without a
+  display if none is configured.
+- Simulation mode still starts the real camera path before vehicle init.
+- The layers still couple through concrete classes
+  (controller._control_drone_locked, camera_manager.target_dx) rather than the
+  TargetReport / HighLevelCommand / Telemetry gateways in architecture.md.
+- position_now is integrated from Pixhawk-reported velocity, not a fully
+  validated optical-flow position loop.
+- Mask streaming has a weak None-frame path; handle carefully during demos.
+- The web return_home button now just triggers land() (no dedicated return-home
+  flow; Mission C already flies the drone back along the line).
+
+
+Current Project Goal
+--------------------
+Fly one autonomous A -> B -> C camera mission and drop one ball per target:
+- Mission A: leave the start (white-line follow OR threshold-circle wait) and
+  line up the first target.
+- Mission B: visit each target and center over it, then drop one servo per
+  target. Two B variants share the same centering code:
+    * simple: search each color in mission_circle sequentially.
+    * map (main path, `python main.py line map`): dead-reckon between KNOWN
+      matrix stations from map_mission.json, snapping position after each
+      centering so drift never accumulates.
+- Mission C: return along the white line and land exactly once (with H-pad
+  centering in the line+map flow).
+Keep all flight-safety behavior unchanged without explicit review, and keep this
+summary plus NEXT_THREAD_PROMPT.txt in sync whenever mission_circle, the A/B/C
+boundaries, centering strategy, or planner tunables change. architecture.md
+remains the canonical target for the eventual strict 3-layer API split.

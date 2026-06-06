@@ -1,0 +1,69 @@
+Forensic review of a past flight log (battery-failsafe run). Context read from
+the repo docs `architecture.md` and `CODEBASE_SUMMARY_7.txt`. No code was changed.
+The findings below are hardware/autopilot-config observations and are independent
+of the current A -> B -> C mission code; they remain valid as a pre-flight
+checklist.
+
+**Problems Visible In The Log**
+
+1. **Battery monitor/failsafe problem**
+   The Pixhawk reports:
+   ```text
+   Battery 1 is missing, last: 15.13V used 0 mAh
+   Battery Failsafe - Disarming
+   ```
+   This is the main issue. The autopilot thinks Battery 1 is not healthy/configured, then triggers a battery failsafe and disarms.
+
+2. **Arming checks are disabled**
+   ```text
+   Warning: Arming Checks Disabled
+   ```
+   This is unsafe for flight. It allowed the vehicle to arm later even though the system was still in `CRITICAL` state.
+
+3. **Vehicle continued after `CRITICAL` status**
+   After the battery failsafe, the log repeatedly shows:
+   ```text
+   system_status=CRITICAL
+   ```
+   But the code still retries arming, switches to `GUIDED`, takes off, and starts the mission. That should be treated as a serious safety issue.
+
+4. **First arm attempt failed**
+   ```text
+   Err: Arm timeout in current mode.
+   ```
+   This likely happened because the battery failsafe disarmed the vehicle during the first arming attempt.
+
+5. **Altitude readings disagree**
+   Target takeoff altitude was `1.5m`, but near takeoff completion:
+   ```text
+   global_rel_alt=0.861
+   rangefinder_raw=0.94
+   ```
+   The code considered takeoff complete from relative altitude math, but the rangefinder showed under 1 m. Also:
+   ```text
+   alt_ahrs=None
+   baro=0.00m
+   ```
+   AHRS altitude is missing and barometer-relative altitude is not useful in the status output.
+
+6. **Custom armability looks too permissive**
+   Early log:
+   ```text
+   ekf_predposhorizrel=False
+   custom_is_armable=True
+   ```
+   Because the vehicle is in `LOITER`, the custom armability logic allows readiness even before the EKF relative horizontal position flag becomes true. With ArduPilot arming checks disabled, this is risky.
+
+7. **Landing/shutdown is not clean**
+   After Ctrl+C:
+   ```text
+   Err: Velocity control denied with vehicle state landing.
+   ```
+   The mission/control thread was still trying to send velocity commands while landing had already started. The guard blocked them, but shutdown ordering should be improved later.
+
+8. **Program needed repeated Ctrl+C**
+   The final threading `KeyboardInterrupt` suggests cleanup is not fully graceful.
+
+**Immediate hardware/config checks**
+
+Check Pixhawk battery setup first: battery monitor wiring, `BATT_MONITOR`, voltage/current pins, voltage multiplier, battery failsafe params, and restore `ARMING_CHECK` before any real flight. Do not fix this by hiding the Python warning; the Pixhawk itself is reporting the battery failsafe.

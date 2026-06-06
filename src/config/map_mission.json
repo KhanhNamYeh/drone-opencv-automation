@@ -1,0 +1,18 @@
+{
+  "matrix_size": 5,
+  "cell_size_m": 0.75,
+  "entry_cell": [0, 2],
+  "mission_circle": ["yellow", "yellow", "blue",  "red", "red", "red"],
+  "stations": {
+    "F1": {"cell": [2, 2], "color": "red"},
+    "F2": {"cell": [4, 1], "color": "red"},
+    "F6": {"cell": [4, 0], "color": "red"},
+    "F3": {"cell": [0, 1], "color": "yellow"},
+    "F4": {"cell": [0, 3], "color": "yellow"},
+    "F5": {"cell": [3, 3], "color": "blue"}
+  },
+  "visit_plan_by_mission_circle": {
+    "yellow,yellow,blue,red,red,red": ["F3", "F4", "F5", "F1", "F2", "F6"]
+  },
+  "hop_overshoot_margin": 0.30
+}

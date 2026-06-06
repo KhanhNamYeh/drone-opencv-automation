@@ -1,0 +1,15 @@
+{
+  "threshold_percent": 5.0,
+  "mission_circle": ["yellow", "yellow", "blue",  "red", "red", "red"],
+  "land_trigger_percent": {
+    "red": 30.0,
+    "yellow": 15.0,
+    "blue": 5.0
+  },
+  "expected_area_px": {
+    "red": 20000,
+    "yellow": 12000,
+    "blue": 2500
+  },
+  "servo_drop_hover_s": 0.6
+}
