@@ -1,0 +1,8 @@
+# Drone Drop Sim (simulation) -- phu thuoc
+# Cai: pip install -r requirements.txt
+
+pygame>=2.6,<3       # cua so + ve frame camera/HUD
+numpy>=1.24          # frame ndarray (VisionAPI.read) cho xu ly anh/detect
+
+# Tuy chon: neu ban viet detect line/vong trong mission/auto.py bang OpenCV
+# opencv-python>=4.8

@@ -1,0 +1,18 @@
+{
+  "name": "straight_8m",
+  "description": "Bay thang doc line 8m roi dung lai",
+  "coord_note": "(y, x): +Y = di thang doc line, +X = sang phai",
+  "start": { "y_m": 0.0, "x_m": 0.0 },
+  "objective": {
+    "type": "go_straight",
+    "axis": "y",
+    "distance_m": 8.0
+  },
+  "stop_when": {
+    "reached_y_m": 8.0,
+    "tolerance_m": 0.1
+  },
+  "constraints": {
+    "max_step_m": 0.5
+  }
+}

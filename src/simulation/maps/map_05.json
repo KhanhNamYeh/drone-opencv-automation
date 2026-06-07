@@ -1,0 +1,61 @@
+{
+  "field": {
+    "line_start": [
+      0.0,
+      0.0
+    ],
+    "line_end": [
+      7.5,
+      0.0
+    ],
+    "line_length_m": 7.5,
+    "area_center": [
+      10.5,
+      0.0
+    ],
+    "area_radius_m": 2.5,
+    "coord_note": "(y, x): +Y=di thang doc line, +X=sang phai"
+  },
+  "camera": {
+    "px": 640,
+    "meters": 2.0,
+    "scale_px_per_m": 320.0
+  },
+  "circles": [
+    {
+      "id": "F_center",
+      "color": "red",
+      "radius_m": 0.5,
+      "y_m": 10.5,
+      "x_m": 0.0
+    },
+    {
+      "id": "F_red",
+      "color": "red",
+      "radius_m": 0.5,
+      "y_m": 10.0038,
+      "x_m": 2.4503
+    },
+    {
+      "id": "F_y1",
+      "color": "yellow",
+      "radius_m": 0.3,
+      "y_m": 9.7078,
+      "x_m": -2.3712
+    },
+    {
+      "id": "F_y2",
+      "color": "yellow",
+      "radius_m": 0.3,
+      "y_m": 12.6774,
+      "x_m": 1.2284
+    },
+    {
+      "id": "F_blue",
+      "color": "blue",
+      "radius_m": 0.2,
+      "y_m": 11.3005,
+      "x_m": -2.3684
+    }
+  ]
+}

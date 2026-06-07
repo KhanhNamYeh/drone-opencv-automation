@@ -1,0 +1,23 @@
+{
+  "_comment": "5x5 matrix map of the rings (same schema as src/config/map_mission.json). The drop zone is a circle r=2.5 m around AREA_CENTER (10.5,0); a 5x5 grid with cell_size_m=1.25 covers it (centre ring -> cell [2,2]). MAP 1 (hardcoded competition layout) uses the 'stations'/'visit_plan' below directly. MAPS 2-5 are RANDOM, so the bridge GENERATES stations from the live map (bridge/map_from_engine.py) using matrix_size/cell_size/entry_cell/hop_overshoot_margin + mission_circle below. The planner navigates by RELATIVE cell deltas and centres via the camera, so absolute coords need not match world coords.",
+
+  "matrix_size": 5,
+  "cell_size_m": 1.25,
+  "entry_cell": [0, 2],
+  "hop_overshoot_margin": 0.30,
+
+  "mission_circle": ["red", "red", "yellow", "yellow", "blue"],
+
+  "stations": {
+    "F1": { "cell": [0, 2], "color": "red" },
+    "F2": { "cell": [2, 2], "color": "red" },
+    "F3": { "cell": [2, 0], "color": "yellow" },
+    "F4": { "cell": [2, 4], "color": "yellow" },
+    "F5": { "cell": [4, 2], "color": "blue" }
+  },
+
+  "visit_plan_by_mission_circle": {
+    "red,red,yellow,yellow,blue": ["F1", "F2", "F3", "F4", "F5"],
+    "red,red,blue": ["F1", "F2", "F5"]
+  }
+}

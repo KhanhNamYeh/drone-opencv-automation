@@ -1,0 +1,25 @@
+{
+  "_comment": "Sim tuning + auto options. Edited freely; loaded by config/loader.py and applied to the bridge (SimController) + the real DetectMissionPlanner. Env vars (SIM_*) override the 'auto' block.",
+
+  "controller": {
+    "speed": 3.0,
+    "center_gain": 0.6,
+    "hover_cap": 1.0,
+    "vel_decay": 0.12,
+    "max_dt": 0.2
+  },
+
+  "auto": {
+    "use_line": true,
+    "map_mode": false,
+    "real_detectors": false
+  },
+
+  "centering": {
+    "land_trigger_percent": 20.0,
+    "threshold_percent": 5.0,
+    "servo_drop_hover_s": 0.4
+  },
+
+  "mission_color": ["red", "red", "blue"]
+}
